@@ -118,6 +118,29 @@ fn run(
     cancel: Option<&CancelToken>,
     require_complete: bool,
 ) -> Result<SpeechTranscript, PennelError> {
+    run_detailed(
+        model,
+        samples,
+        language,
+        vocabulary,
+        None,
+        cancel,
+        require_complete,
+    )
+    .map(|(transcript, _)| transcript)
+}
+
+/// Recognition plus the language the model detected, when it detected one.
+#[cfg(feature = "local-models")]
+fn run_detailed(
+    model: &mut Loaded,
+    samples: &[f32],
+    language: Option<&str>,
+    vocabulary: &[String],
+    context: Option<&str>,
+    cancel: Option<&CancelToken>,
+    require_complete: bool,
+) -> Result<(SpeechTranscript, Option<String>), PennelError> {
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(PennelError::Cancelled);
     }
@@ -128,6 +151,7 @@ fn run(
         model.supports_vocabulary,
         model.supports_context,
     );
+    apply_context(&mut options, context, model.supports_context);
     options.timestamps = model.max_timestamp_kind;
     if let Some(cancel) = cancel {
         model.session.set_cancel_token(cancel);
@@ -138,11 +162,16 @@ fn run(
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(PennelError::Cancelled);
     }
+    let detected = match &result {
+        Ok(transcript) => transcript.language.clone(),
+        Err(error) => error.partial().and_then(|partial| partial.language.clone()),
+    };
     transcript_result(
         result,
         require_complete,
         crate::wav::sample_duration_ms(samples.len() as u64, 16_000),
     )
+    .map(|transcript| (transcript, detected))
 }
 
 #[cfg(all(feature = "local-models", test))]
@@ -267,6 +296,25 @@ pub(crate) fn run_options(
     options
 }
 
+/// Adds the previous recognized text after any glossary, for models that accept context.
+#[cfg(feature = "local-models")]
+pub(crate) fn apply_context(
+    options: &mut RunOptions,
+    context: Option<&str>,
+    supports_context: bool,
+) {
+    let Some(context) = context.map(str::trim).filter(|context| !context.is_empty()) else {
+        return;
+    };
+    if !supports_context {
+        return;
+    }
+    options.prompt = Some(match options.prompt.take() {
+        Some(glossary) => format!("{glossary}. {context}"),
+        None => context.to_owned(),
+    });
+}
+
 #[cfg(feature = "local-models")]
 impl LocalEngine {
     #[cfg(test)]
@@ -322,14 +370,34 @@ impl LocalEngine {
         self.transcribe_result(model_path, samples, language, vocabulary, false)
     }
 
-    pub(crate) fn transcribe_complete_timed(
+    /// Meeting recognition with the previous text as context; also returns the detected language.
+    pub(crate) fn transcribe_meeting(
         &self,
         model_path: &Path,
         samples: &[f32],
         language: Option<&str>,
         vocabulary: &[String],
-    ) -> Result<SpeechTranscript, PennelError> {
-        self.transcribe_result(model_path, samples, language, vocabulary, true)
+        context: Option<&str>,
+        require_complete: bool,
+    ) -> Result<(SpeechTranscript, Option<String>), PennelError> {
+        self.authoritative.fetch_add(1, Ordering::SeqCst);
+        let _demand = SpeechDemand(&self.authoritative);
+        if let Some(preview) = self.preview_cancel.lock().unwrap().take() {
+            preview.cancel();
+        }
+        if !model_path.exists() {
+            return Err(PennelError::ModelNotDownloaded);
+        }
+        let mut loaded = self.loaded.lock().unwrap();
+        run_detailed(
+            loaded_model(&mut loaded, model_path)?,
+            samples,
+            language,
+            vocabulary,
+            context,
+            None,
+            require_complete,
+        )
     }
 
     fn transcribe_result(
@@ -465,14 +533,16 @@ impl LocalEngine {
             .map(SpeechTranscript::plain)
     }
 
-    pub(crate) fn transcribe_complete_timed(
+    pub(crate) fn transcribe_meeting(
         &self,
-        model_path: &Path,
-        samples: &[f32],
-        language: Option<&str>,
-        vocabulary: &[String],
-    ) -> Result<SpeechTranscript, PennelError> {
-        self.transcribe_timed(model_path, samples, language, vocabulary)
+        _model_path: &Path,
+        _samples: &[f32],
+        _language: Option<&str>,
+        _vocabulary: &[String],
+        _context: Option<&str>,
+        _require_complete: bool,
+    ) -> Result<(SpeechTranscript, Option<String>), PennelError> {
+        Err(PennelError::local_models_unavailable())
     }
 
     pub(crate) fn preview(
@@ -821,6 +891,25 @@ mod tests {
         let neither = run_options(None, &[], &terms, false, false);
         assert!(neither.vocabulary.is_empty());
         assert_eq!(neither.prompt, None);
+    }
+
+    #[cfg(feature = "local-models")]
+    #[test]
+    fn meeting_context_follows_the_glossary_only_where_supported() {
+        let terms = langs(&["Pennel"]);
+        let mut both = run_options(None, &[], &terms, true, true);
+        apply_context(&mut both, Some("vorige zin"), true);
+        assert_eq!(both.vocabulary, terms);
+        assert_eq!(both.prompt.as_deref(), Some("vorige zin"));
+        let mut joined = run_options(None, &[], &terms, false, true);
+        apply_context(&mut joined, Some("vorige zin"), true);
+        assert_eq!(joined.prompt.as_deref(), Some("Pennel. vorige zin"));
+        let mut unsupported = run_options(None, &[], &terms, true, false);
+        apply_context(&mut unsupported, Some("vorige zin"), false);
+        assert_eq!(unsupported.prompt, None);
+        let mut blank = run_options(None, &[], &[], true, true);
+        apply_context(&mut blank, Some("   "), true);
+        assert_eq!(blank.prompt, None);
     }
 
     #[cfg(feature = "local-models")]

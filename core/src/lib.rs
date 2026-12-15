@@ -45,6 +45,7 @@ mod meeting_preview;
 mod meeting_qualification;
 mod meeting_recording;
 mod meeting_scheduler;
+mod meeting_speech;
 mod meeting_suggestion_automation;
 mod meeting_summary;
 mod meeting_timeline;

@@ -658,10 +658,19 @@ impl MeetingSession {
         let worker = std::thread::spawn(move || {
             let mut failed_chunks = 0;
             let mut paused = false;
+            let mut speech =
+                crate::meeting_speech::MeetingSpeech::new(settings.language.as_deref());
             for job in stored_receiver {
                 let attempted = !paused && !worker_terminal.load(Ordering::SeqCst);
                 let (segment, spans) = match if attempted {
-                    transcribe_job(&engine, &settings, &keys, &job, &worker_terminal)
+                    transcribe_job(
+                        &engine,
+                        &settings,
+                        &keys,
+                        &job,
+                        &worker_terminal,
+                        &mut speech,
+                    )
                 } else {
                     Ok((job.failed(), Vec::new()))
                 } {
@@ -934,6 +943,7 @@ fn transcribe_job(
     keys: &ApiKeys,
     job: &StoredJob,
     terminal: &AtomicBool,
+    speech: &mut crate::meeting_speech::MeetingSpeech,
 ) -> Result<(Segment, Vec<crate::TimedTextSpan>), PennelError> {
     if !job.path.parent().is_some_and(|parent| {
         std::fs::symlink_metadata(parent)
@@ -956,7 +966,7 @@ fn transcribe_job(
         if terminal.load(Ordering::SeqCst) {
             break;
         }
-        result = engine.stt_meeting(settings, &wav, keys);
+        result = engine.stt_meeting_in(settings, &wav, keys, speech, job.speaker.label());
         if result.is_ok() {
             break;
         }

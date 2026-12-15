@@ -401,15 +401,19 @@ impl PennelEngine {
         };
         self.publish_retranscription(id, &status, &mut notify);
         let mut result = (|| {
-            let mut utterances = stage_audio_timed(
+            let mut speech =
+                crate::meeting_speech::MeetingSpeech::new(frozen.settings.language.as_deref());
+            let mut utterances = stage_audio_tracked(
                 &tracks,
                 &exclusions,
                 &mut decode,
-                |samples| {
-                    self.transcribe_complete_local_timed(
+                |samples, source| {
+                    self.transcribe_meeting_local(
                         &frozen.settings,
                         &frozen.model_path,
                         samples,
+                        &mut speech,
+                        source,
                     )
                 },
                 |progress| {
@@ -674,15 +678,40 @@ pub(crate) fn stage_audio(
     .map(|rows| rows.into_iter().map(|row| row.segment).collect())
 }
 
+#[cfg(test)]
 pub(crate) fn stage_audio_timed(
     tracks: &[(Speaker, PathBuf)],
     exclusions: &[(u64, u64)],
-    mut decode: impl FnMut(&Path) -> Result<Vec<f32>, PennelError>,
+    decode: impl FnMut(&Path) -> Result<Vec<f32>, PennelError>,
     mut transcribe: impl FnMut(&[f32]) -> Result<crate::SpeechTranscript, PennelError>,
+    progress: impl FnMut(RetranscriptionProgress),
+) -> Result<Vec<crate::meeting_utterances::MeetingUtterance>, PennelError> {
+    stage_audio_tracked(
+        tracks,
+        exclusions,
+        decode,
+        |samples, _| transcribe(samples),
+        progress,
+    )
+}
+
+/// Recognizes each track in order; `transcribe` also receives the recording source of the chunk.
+pub(crate) fn stage_audio_tracked(
+    tracks: &[(Speaker, PathBuf)],
+    exclusions: &[(u64, u64)],
+    mut decode: impl FnMut(&Path) -> Result<Vec<f32>, PennelError>,
+    mut transcribe: impl FnMut(&[f32], &str) -> Result<crate::SpeechTranscript, PennelError>,
     mut progress: impl FnMut(RetranscriptionProgress),
 ) -> Result<Vec<crate::meeting_utterances::MeetingUtterance>, PennelError> {
     let mut segments = Vec::new();
     for (speaker, path) in tracks {
+        let source = if path.file_name().is_some_and(|name| name == "room.m4a") {
+            "room_microphone"
+        } else if *speaker == Speaker::Me {
+            "microphone"
+        } else {
+            "system_audio"
+        };
         progress(RetranscriptionProgress {
             phase: RetranscriptionPhase::Decoding,
             speaker: Some(*speaker),
@@ -718,7 +747,7 @@ pub(crate) fn stage_audio_timed(
                     chunk.samples.len() as u64,
                     16_000,
                 ));
-            let transcript = transcribe(&chunk.samples)?;
+            let transcript = transcribe(&chunk.samples, source)?;
             if !transcript.complete {
                 return Err(PennelError::InvalidResponse {
                     message: "Recognition stopped before the saved audio ended. The previous transcript has not been changed.".into(),
@@ -734,13 +763,6 @@ pub(crate) fn stage_audio_timed(
                 .trimmed(),
             );
             if !is_hallucination(&transcript.text) {
-                let source = if path.file_name().is_some_and(|name| name == "room.m4a") {
-                    "room_microphone"
-                } else if *speaker == Speaker::Me {
-                    "microphone"
-                } else {
-                    "system_audio"
-                };
                 let mut row = crate::meeting_utterances::MeetingUtterance::new(
                     Segment {
                         start_ms: chunk.start_ms,
