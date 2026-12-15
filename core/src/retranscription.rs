@@ -724,13 +724,15 @@ pub(crate) fn stage_audio_timed(
                     message: "Recognition stopped before the saved audio ended. The previous transcript has not been changed.".into(),
                 });
             }
-            let transcript = crate::SpeechTranscript::validated(
-                transcript.text,
-                transcript.spans,
-                transcript.timing_kind,
-                end_ms - chunk.start_ms,
-            )
-            .trimmed();
+            let transcript = crate::speech::clean_meeting_transcript(
+                crate::SpeechTranscript::validated(
+                    transcript.text,
+                    transcript.spans,
+                    transcript.timing_kind,
+                    end_ms - chunk.start_ms,
+                )
+                .trimmed(),
+            );
             if !is_hallucination(&transcript.text) {
                 let source = if path.file_name().is_some_and(|name| name == "room.m4a") {
                     "room_microphone"

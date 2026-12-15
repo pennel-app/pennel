@@ -964,6 +964,7 @@ fn transcribe_job(
     let mut segment = job.failed();
     let mut spans = Vec::new();
     if let Ok(transcript) = result {
+        let transcript = crate::speech::clean_meeting_transcript(transcript);
         segment.failed = !transcript.complete;
         segment.text = if is_hallucination(&transcript.text) {
             String::new()

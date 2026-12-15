@@ -1549,7 +1549,7 @@ impl PennelEngine {
                 continue;
             }
             let transcript = match self.stt_meeting(&settings, &wav, &keys) {
-                Ok(transcript) => transcript,
+                Ok(transcript) => crate::speech::clean_meeting_transcript(transcript),
                 Err(error) => {
                     // Stop service work and retain actionable provider/account guidance.
                     batch_error = Some(meeting_retry_error(error));
