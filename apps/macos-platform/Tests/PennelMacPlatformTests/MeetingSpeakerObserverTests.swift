@@ -592,3 +592,92 @@ final class MeetingSpeakerCallAssociationTests: XCTestCase {
         XCTAssertEqual(MeetingSpeakerObserver.callAssociationReason(states), "ambiguous_call")
     }
 }
+
+final class MeetingSpeakerBindingPauseTests: XCTestCase {
+    private func resume(paused: Bool = true, sameProcess: Bool = true, sameWindow: Bool = true,
+                        sameWindowNumber: Bool = true, callControls: Bool = true) -> TeamsBindingResume {
+        MeetingSpeakerObserver.resumeDecision(paused: paused, sameProcess: sameProcess, sameWindow: sameWindow,
+                                              sameWindowNumber: sameWindowNumber, callControls: callControls)
+    }
+
+    func testHiddenOrMinimizedCallKeepsItsBindingAndTheSameWindowResumes() {
+        // App hidden, focused window minimized, no focused window, or covered/another Space.
+        for reason in ["window_hidden", "window_unavailable", "window_not_visible"] {
+            XCTAssertTrue(MeetingSpeakerObserver.pauseKeepsBinding(reason, boundWindowPresent: nil), reason)
+            XCTAssertTrue(MeetingSpeakerObserver.pauseKeepsBinding(reason, boundWindowPresent: true), reason)
+            XCTAssertFalse(MeetingSpeakerObserver.pauseKeepsBinding(reason, boundWindowPresent: false), reason)
+        }
+        XCTAssertEqual(resume(), .resume)
+    }
+
+    func testAPausedBindingResumesOnlyWhenTheWindowShowsCallControlsAgain() {
+        XCTAssertEqual(resume(callControls: false), .wait)
+        // An unpaused binding keeps today's rule: readable tiles alone continue the call.
+        XCTAssertEqual(resume(paused: false, callControls: false), .resume)
+    }
+
+    func testAChangedWindowNumberElementOrProcessIsNeverResumed() {
+        XCTAssertEqual(resume(sameWindowNumber: false), .replace)
+        XCTAssertEqual(resume(sameWindow: false), .replace)
+        XCTAssertEqual(resume(sameProcess: false), .replace)
+        XCTAssertEqual(resume(paused: false, sameWindowNumber: false), .replace)
+    }
+
+    func testAmbiguousCallKeepsTheBindingOnlyWhileTheBoundWindowIsPresent() {
+        // The main window is focused while the bound call window is still open behind it.
+        let mainFocused = [
+            TeamsCallWindowState(kind: .other, focused: true),
+            TeamsCallWindowState(kind: .call, bound: true),
+        ]
+        XCTAssertEqual(MeetingSpeakerObserver.callAssociationReason(mainFocused), "ambiguous_call")
+        XCTAssertTrue(MeetingSpeakerObserver.pauseKeepsBinding(
+            "ambiguous_call", boundWindowPresent: mainFocused.contains(where: \.bound)))
+
+        let boundGone = [
+            TeamsCallWindowState(kind: .other, focused: true),
+            TeamsCallWindowState(kind: .unreadable),
+        ]
+        XCTAssertEqual(MeetingSpeakerObserver.callAssociationReason(boundGone), "ambiguous_call")
+        XCTAssertFalse(MeetingSpeakerObserver.pauseKeepsBinding(
+            "ambiguous_call", boundWindowPresent: boundGone.contains(where: \.bound)))
+        XCTAssertFalse(MeetingSpeakerObserver.pauseKeepsBinding("ambiguous_call", boundWindowPresent: nil))
+        XCTAssertFalse(MeetingSpeakerObserver.pauseKeepsBinding("layout_unavailable", boundWindowPresent: nil))
+        XCTAssertTrue(MeetingSpeakerObserver.pauseKeepsBinding("layout_unavailable", boundWindowPresent: true))
+    }
+
+    func testPermissionProcessAndCallChangesNeverKeepABinding() {
+        for reason in ["permission_denied", "unsupported", "app_unavailable", "ambiguous_process",
+                       "call_changed", "roster_unavailable", "anything_else"] {
+            for present in [nil, true, false] as [Bool?] {
+                XCTAssertFalse(MeetingSpeakerObserver.pauseKeepsBinding(reason, boundWindowPresent: present), reason)
+            }
+        }
+    }
+}
+
+final class MeetingSpeakerDuplicateNameTests: XCTestCase {
+    private let idleRing = ["fui-Primitive", "___dv8x4j0", "f1429bq1"]
+    private let speakingRing = ["fui-Primitive", "___1vvhwjq", "vdi-frame-occlusion"]
+
+    func testReportsWhichDisplayNamesWereShared() {
+        let snapshot = TeamsParticipantParser.snapshot(windows: [window(
+            tile("Ann, video is on", shown: "Ann", ring: speakingRing),
+            tile("ann, video is off", shown: "ann", ring: idleRing),
+            tile("Bert, video is off", shown: "Bert", ring: idleRing),
+            tile("ANN, video is off", shown: "ANN", ring: idleRing)
+        )])
+        XCTAssertTrue(snapshot.duplicateNames)
+        XCTAssertEqual(snapshot.duplicateDisplayNames, ["Ann"])
+        XCTAssertEqual(snapshot.participants, ["Ann", "Bert"])
+    }
+
+    func testMergingKeepsSharedNamesFromEitherWindow() {
+        let a = MeetingSpeakerSnapshot(available: true, participants: ["Ann"], speaking: [], duplicateNames: true,
+                                       duplicateDisplayNames: ["Ann"])
+        let b = MeetingSpeakerSnapshot(available: true, participants: ["Bert"], speaking: [], duplicateNames: true,
+                                       duplicateDisplayNames: ["Bert", "Ann"])
+        let merged = MeetingSpeakerObserver.merge(a, b)
+        XCTAssertTrue(merged.duplicateNames)
+        XCTAssertEqual(merged.duplicateDisplayNames, ["Ann", "Bert"])
+    }
+}

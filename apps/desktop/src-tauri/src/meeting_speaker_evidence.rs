@@ -76,6 +76,7 @@ struct SamplerHealth {
     last_read_reason: Option<String>,
     availability: AppEvidenceAvailability,
     reason: Option<String>,
+    paused: bool,
     binding_verified: bool,
     producer_running: bool,
     stop_requested: bool,
@@ -149,13 +150,20 @@ impl SamplerHealth {
             .filter(|sample| sample.available)
             .count();
         self.availability = sampled.availability;
-        self.reason = health_reason(sampled.unavailable_reason.as_deref());
+        self.paused = sampled.paused && !sampled.invalidated;
+        // `last_read_reason` keeps the native cause; this says evidence is waiting, not lost.
+        self.reason = if self.paused {
+            Some("evidence_paused".into())
+        } else {
+            health_reason(sampled.unavailable_reason.as_deref())
+        };
         self.binding_verified = sampled.window.is_some() && !sampled.invalidated;
         self.clean_end = sampled.ended && !sampled.invalidated;
     }
 
     fn revoke(&mut self) {
         self.revoked = true;
+        self.paused = false;
         self.availability = AppEvidenceAvailability::Disabled;
         self.reason = Some("consent_revoked".into());
         self.binding_verified = false;
@@ -179,6 +187,7 @@ impl SamplerHealth {
             "last_read_reason": self.last_read_reason,
             "availability": self.availability,
             "reason": self.reason,
+            "paused": self.paused,
             "binding_verified": self.binding_verified,
             "producer_running": self.producer_running && handle_running,
             "stop_requested": self.stop_requested,
@@ -199,6 +208,7 @@ impl Drop for ProducerHealth {
             health.panicked = true;
             health.availability = AppEvidenceAvailability::Unavailable;
             health.reason = Some("sampler_failed".into());
+            health.paused = false;
             health.binding_verified = false;
             health.retained_sample_count = 0;
             health.available_sample_count = 0;
@@ -310,7 +320,20 @@ struct Reading {
     window: Option<CallWindow>,
     unavailable_reason: Option<String>,
     duplicate_names: bool,
+    duplicate_display_names: Vec<String>,
 }
+
+/// Reads that say nothing about the call itself: its window is hidden, minimized, covered, on
+/// another Space, not focused, or shares the app with a window that cannot be classified. Evidence
+/// waits for the same call window to become readable again; the gap is missing evidence.
+#[cfg(any(target_os = "macos", test))]
+const PAUSING_REASONS: &[&str] = &[
+    "window_hidden",
+    "window_not_visible",
+    "window_unavailable",
+    "ambiguous_call",
+    "layout_unavailable",
+];
 
 #[derive(Default)]
 struct Sampled {
@@ -320,6 +343,12 @@ struct Sampled {
     availability: AppEvidenceAvailability,
     unavailable_reason: Option<String>,
     duplicate_names: bool,
+    /// Names the app showed for more than one person.
+    duplicate_display_names: Vec<String>,
+    /// A duplicate was reported without its name, so any name may be shared.
+    duplicate_unattributed: bool,
+    /// Waiting for the bound call window to become readable again.
+    paused: bool,
     invalidated: bool,
     #[cfg(any(target_os = "macos", test))]
     ended: bool,
@@ -340,9 +369,47 @@ impl Sampled {
 
     #[cfg(any(target_os = "macos", test))]
     fn preserve_duplicate_veto(&mut self, reading: &Reading) {
-        // This boolean can only veto a name. Even a slow initial scan may conservatively
+        // A duplicate report can only veto names. Even a slow initial scan may conservatively
         // retain it without establishing a window binding or accepting participant strings.
         self.duplicate_names |= reading.duplicate_names;
+        if reading.duplicate_names && reading.duplicate_display_names.is_empty() {
+            self.duplicate_unattributed = true;
+        }
+        for name in &reading.duplicate_display_names {
+            let name = name.trim();
+            if !name.is_empty()
+                && !self
+                    .duplicate_display_names
+                    .iter()
+                    .any(|known| known.to_lowercase() == name.to_lowercase())
+            {
+                self.duplicate_display_names.push(name.to_owned());
+            }
+        }
+    }
+
+    /// Display names withheld from naming. Empty with `duplicate_names` set means all of them.
+    fn withheld_duplicate_names(&self) -> Vec<String> {
+        if self.duplicate_unattributed {
+            Vec::new()
+        } else {
+            self.duplicate_display_names.clone()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn pauses(&self, reading: &Reading) -> bool {
+        !reading.available
+            && !reading.call_active
+            && !reading.call_ended
+            && reading
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| PAUSING_REASONS.contains(&reason))
+            && reading
+                .window
+                .as_ref()
+                .is_none_or(|window| self.window.as_ref().is_none_or(|bound| bound == window))
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -385,7 +452,6 @@ impl Sampled {
                 // A later bounded proof can establish the first window while its labels remain
                 // quarantined; a slow initial read cannot establish that authority.
                 self.window = reading.window;
-                self.duplicate_names |= reading.duplicate_names;
             }
             self.unavailable_reason = Some("audio_observation_timing_unverified".into());
             return;
@@ -432,6 +498,9 @@ impl Sampled {
         self.participants.clear();
         self.window = None;
         self.duplicate_names = false;
+        self.duplicate_display_names.clear();
+        self.duplicate_unattributed = false;
+        self.paused = false;
         self.availability = AppEvidenceAvailability::Unavailable;
         self.unavailable_reason = Some("audio_capture_not_app_scoped".into());
         self.invalidated = true;
@@ -442,6 +511,9 @@ impl Sampled {
         self.participants.clear();
         self.window = None;
         self.duplicate_names = false;
+        self.duplicate_display_names.clear();
+        self.duplicate_unattributed = false;
+        self.paused = false;
         self.availability = AppEvidenceAvailability::Disabled;
         self.unavailable_reason = Some("consent_revoked".into());
         self.invalidated = true;
@@ -461,9 +533,20 @@ impl Sampled {
                 .as_ref()
                 .is_none_or(|bound| Some(bound) == reading.window.as_ref())
         {
+            self.preserve_duplicate_veto(&reading);
             self.window = reading.window;
-            self.duplicate_names |= reading.duplicate_names;
+            self.paused = false;
             self.unavailable_reason = Some("speaking_state_unknown".into());
+            self.samples.push(SpeakingSample {
+                at_ms,
+                available: false,
+                speaking: Vec::new(),
+            });
+            return;
+        }
+        if self.pauses(&reading) {
+            self.paused = true;
+            self.unavailable_reason = reading.unavailable_reason;
             self.samples.push(SpeakingSample {
                 at_ms,
                 available: false,
@@ -518,6 +601,7 @@ impl Sampled {
                 _ => AppEvidenceAvailability::Unavailable,
             };
             self.unavailable_reason = Some(reason.to_owned());
+            self.paused = false;
             self.invalidated = true;
             self.samples.push(SpeakingSample {
                 at_ms,
@@ -535,10 +619,11 @@ impl Sampled {
             self.ended = true;
             return;
         }
+        self.preserve_duplicate_veto(&reading);
         self.window = reading.window;
         self.availability = AppEvidenceAvailability::Available;
         self.unavailable_reason = None;
-        self.duplicate_names |= reading.duplicate_names;
+        self.paused = false;
         for name in reading.participants {
             if !self.participants.contains(&name) {
                 self.participants.push(name);
@@ -627,6 +712,7 @@ impl EvidenceSampler {
                     window,
                     unavailable_reason: snapshot.unavailable_reason,
                     duplicate_names: snapshot.duplicate_names,
+                    duplicate_display_names: snapshot.duplicate_display_names,
                 }
             },
         )
@@ -769,6 +855,7 @@ impl EvidenceSampler {
         }
         #[cfg(any(target_os = "macos", test))]
         publish_health(Some(&self.health), &sampled);
+        let duplicate_display_names = sampled.withheld_duplicate_names();
         AppSpeakerEvidence {
             app_id: std::mem::take(&mut self.app_id),
             samples: sampled.samples,
@@ -783,6 +870,7 @@ impl EvidenceSampler {
             availability: sampled.availability,
             unavailable_reason: sampled.unavailable_reason,
             duplicate_names: sampled.duplicate_names,
+            duplicate_display_names,
         }
     }
 }
@@ -889,7 +977,8 @@ fn sample_until_with_end(
         }
         publish_health(health, &sampled);
         // A new call can reuse the same Teams window. Once association is lost, an explicit new
-        // recording must establish it again; never keep inspecting a replacement call.
+        // recording must establish it again; never keep inspecting a replacement call. A pause
+        // keeps reading, because only the same bound window can resume it.
         if sampled.invalidated {
             break;
         }
@@ -1721,6 +1810,315 @@ mod tests {
             AppEvidenceAvailability::PermissionDenied
         );
         assert!(revoked.invalidated);
+    }
+
+    fn hidden(reason: &str) -> Reading {
+        Reading {
+            unavailable_reason: Some(reason.into()),
+            ..Reading::default()
+        }
+    }
+
+    const PAUSING: [&str; 5] = [
+        "window_hidden",
+        "window_not_visible",
+        "window_unavailable",
+        "ambiguous_call",
+        "layout_unavailable",
+    ];
+
+    #[test]
+    fn an_unreadable_call_window_pauses_and_the_same_call_resumes() {
+        for reason in PAUSING {
+            let mut sampled = Sampled::default();
+            sampled.observe(0, readable("first"));
+            sampled.observe(500, hidden(reason));
+            assert!(!sampled.invalidated, "{reason} must not end evidence");
+            assert!(sampled.paused);
+            assert_eq!(sampled.unavailable_reason.as_deref(), Some(reason));
+            assert_eq!(sampled.availability, AppEvidenceAvailability::Available);
+            sampled.observe(1_000, hidden(reason));
+
+            let mut bert = readable("first");
+            bert.speaking = vec!["Bert".into()];
+            sampled.observe(1_500, bert);
+            assert!(!sampled.paused);
+            assert!(!sampled.invalidated);
+            assert_eq!(sampled.unavailable_reason, None);
+            assert_eq!(sampled.availability, AppEvidenceAvailability::Available);
+            assert_eq!(sampled.window.as_ref().unwrap().window_id, "first");
+            let available: Vec<_> = sampled
+                .samples
+                .iter()
+                .map(|sample| (sample.at_ms, sample.available))
+                .collect();
+            assert_eq!(
+                available,
+                [(0, true), (500, false), (1_000, false), (1_500, true)]
+            );
+            // The gap is missing evidence: no highlight extends across it.
+            assert!(
+                supported_intervals(&sampled.samples)
+                    .iter()
+                    .all(|(start, end, _)| *end <= 500 || *start >= 1_100)
+            );
+        }
+    }
+
+    #[test]
+    fn a_pause_before_the_first_read_can_still_bind_the_call() {
+        let mut sampled = Sampled::default();
+        sampled.observe(0, hidden("window_not_visible"));
+        assert!(!sampled.invalidated);
+        assert!(sampled.window.is_none());
+        assert_eq!(sampled.availability, AppEvidenceAvailability::Unavailable);
+        sampled.observe(500, readable("first"));
+        assert_eq!(sampled.availability, AppEvidenceAvailability::Available);
+        assert_eq!(sampled.window.unwrap().window_id, "first");
+    }
+
+    #[test]
+    fn resuming_into_another_window_or_process_still_ends_evidence() {
+        let mut other_window = Sampled::default();
+        other_window.observe(0, readable("first"));
+        other_window.observe(500, hidden("window_hidden"));
+        other_window.observe(1_000, readable("second"));
+        assert!(other_window.invalidated);
+        assert_eq!(
+            other_window.unavailable_reason.as_deref(),
+            Some("call_changed")
+        );
+        other_window.observe(1_500, readable("first"));
+        assert!(!other_window.samples.last().unwrap().available);
+
+        let mut other_process = Sampled::default();
+        other_process.observe(0, readable("first"));
+        other_process.observe(500, hidden("ambiguous_call"));
+        let mut replaced = readable("first");
+        replaced.window.as_mut().unwrap().process_started_at_ms += 1;
+        other_process.observe(1_000, replaced);
+        assert!(other_process.invalidated);
+    }
+
+    #[test]
+    fn permission_process_and_unknown_failures_do_not_pause() {
+        for reason in [
+            Some("permission_denied"),
+            Some("unsupported"),
+            Some("ambiguous_process"),
+            Some("app_unavailable"),
+            Some("call_changed"),
+            Some("not_a_known_reason"),
+            None,
+        ] {
+            let mut sampled = Sampled::default();
+            sampled.observe(0, readable("first"));
+            sampled.observe(
+                500,
+                Reading {
+                    unavailable_reason: reason.map(str::to_owned),
+                    ..Reading::default()
+                },
+            );
+            assert!(sampled.invalidated, "{reason:?} must still end evidence");
+            assert!(!sampled.paused);
+        }
+    }
+
+    #[test]
+    fn the_sampler_keeps_reading_through_a_hidden_window() {
+        let stop = AtomicBool::new(false);
+        let disabled = AtomicBool::new(false);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let sampled = sample_until(
+            &stop,
+            &disabled,
+            Instant::now(),
+            Duration::ZERO,
+            &|| true,
+            &|| true,
+            || {
+                let index = reads.fetch_add(1, Ordering::SeqCst);
+                if index == 4 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                match index {
+                    1 | 2 => hidden("window_hidden"),
+                    _ => readable("first"),
+                }
+            },
+        );
+        // Before this change the loop ended at the first hidden read.
+        assert_eq!(reads.load(Ordering::SeqCst), 5);
+        assert!(!sampled.invalidated);
+        assert!(!sampled.paused, "the readable call window resumed sampling");
+        assert_eq!(sampled.availability, AppEvidenceAvailability::Available);
+        assert_eq!(sampled.window.unwrap().window_id, "first");
+        assert_eq!(sampled.participants, ["Ann", "Bert"]);
+    }
+
+    #[test]
+    fn losing_app_scoped_audio_during_a_pause_still_fails_closed() {
+        let stop = AtomicBool::new(false);
+        let disabled = AtomicBool::new(false);
+        let scoped = AtomicBool::new(true);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let sampled = sample_until(
+            &stop,
+            &disabled,
+            Instant::now(),
+            Duration::ZERO,
+            &|| true,
+            &|| scoped.load(Ordering::SeqCst),
+            || match reads.fetch_add(1, Ordering::SeqCst) {
+                0 => readable("first"),
+                1 => hidden("window_hidden"),
+                _ => {
+                    scoped.store(false, Ordering::SeqCst);
+                    readable("first")
+                }
+            },
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert!(sampled.invalidated);
+        assert!(sampled.samples.is_empty());
+        assert!(sampled.participants.is_empty());
+        assert!(sampled.window.is_none());
+        assert_eq!(sampled.availability, AppEvidenceAvailability::Unavailable);
+        assert_eq!(
+            sampled.unavailable_reason.as_deref(),
+            Some("audio_capture_not_app_scoped")
+        );
+    }
+
+    #[test]
+    fn a_paused_recording_that_loses_scope_erases_names_at_finish() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scoped = Arc::new(AtomicBool::new(true));
+        let sampler = EvidenceSampler::spawn(
+            TEAMS,
+            Instant::now(),
+            "meeting-uid",
+            "2026-11-09T10:00:00Z",
+            Arc::new(|| true),
+            Arc::new({
+                let scoped = scoped.clone();
+                move || scoped.load(Ordering::SeqCst)
+            }),
+            {
+                let reads = reads.clone();
+                move || {
+                    if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                        readable("first")
+                    } else {
+                        hidden("window_hidden")
+                    }
+                }
+            },
+        )
+        .unwrap();
+        while reads.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        scoped.store(false, Ordering::SeqCst);
+        let evidence = sampler.finish();
+        assert!(evidence.samples.is_empty());
+        assert!(evidence.participants.is_empty());
+        assert!(evidence.binding.is_none());
+        assert_eq!(evidence.availability, AppEvidenceAvailability::Unavailable);
+        assert_eq!(
+            evidence.unavailable_reason.as_deref(),
+            Some("audio_capture_not_app_scoped")
+        );
+    }
+
+    #[test]
+    fn live_health_reports_a_pause_and_its_end() {
+        let mut health = SamplerHealth::default();
+        let mut sampled = Sampled::default();
+        sampled.observe(0, readable("first"));
+        sampled.observe(500, hidden("window_hidden"));
+        health.sampled(&sampled);
+        let paused = health.snapshot(true);
+        assert_eq!(paused["paused"], true);
+        assert_eq!(paused["reason"], "evidence_paused");
+        assert_eq!(paused["binding_verified"], true);
+
+        sampled.observe(1_000, readable("first"));
+        health.sampled(&sampled);
+        let resumed = health.snapshot(true);
+        assert_eq!(resumed["paused"], false);
+        assert_eq!(resumed["reason"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn duplicated_display_names_are_kept_per_name() {
+        let mut sampled = Sampled::default();
+        let mut reading = readable("first");
+        reading.duplicate_names = true;
+        reading.duplicate_display_names = vec!["Bert".into()];
+        sampled.observe(0, reading);
+        let mut again = readable("first");
+        again.duplicate_names = true;
+        again.duplicate_display_names = vec!["bert".into(), "Cas".into()];
+        sampled.observe(500, again);
+        assert!(sampled.duplicate_names);
+        assert_eq!(sampled.duplicate_display_names, ["Bert", "Cas"]);
+        assert!(!sampled.duplicate_unattributed);
+
+        let sampler = EvidenceSampler::spawn(
+            TEAMS,
+            Instant::now(),
+            "meeting-uid",
+            "2026-11-09T10:00:00Z",
+            Arc::new(|| true),
+            Arc::new(|| true),
+            || {
+                let mut reading = readable("first");
+                reading.duplicate_names = true;
+                reading.duplicate_display_names = vec!["Bert".into()];
+                reading
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let evidence = sampler.finish();
+        assert!(evidence.duplicate_names);
+        assert_eq!(evidence.duplicate_display_names, ["Bert"]);
+    }
+
+    #[test]
+    fn an_unattributed_duplicate_report_withholds_every_name() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sampler = EvidenceSampler::spawn(
+            TEAMS,
+            Instant::now(),
+            "meeting-uid",
+            "2026-11-09T10:00:00Z",
+            Arc::new(|| true),
+            Arc::new(|| true),
+            {
+                let reads = reads.clone();
+                move || {
+                    let mut reading = readable("first");
+                    reading.duplicate_names = true;
+                    if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                        reading.duplicate_display_names = vec!["Bert".into()];
+                    }
+                    reading
+                }
+            },
+        )
+        .unwrap();
+        while reads.load(Ordering::SeqCst) < 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let evidence = sampler.finish();
+        assert!(evidence.duplicate_names);
+        assert!(
+            evidence.duplicate_display_names.is_empty(),
+            "a report without names means any name may be shared"
+        );
     }
 
     #[test]

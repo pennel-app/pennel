@@ -443,6 +443,7 @@ public func meetingSpeakersSnapshot(_ rawAppId: UnsafePointer<CChar>?) -> Unsafe
         "window_id": (snapshot.windowId as Any?) ?? NSNull(),
         "unavailable_reason": (snapshot.unavailableReason as Any?) ?? NSNull(),
         "duplicate_names": snapshot.duplicateNames,
+        "duplicate_display_names": snapshot.duplicateDisplayNames,
         "call_ended": snapshot.callEnded,
         "call_active": snapshot.callActive,
     ] as [String: Any])

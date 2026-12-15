@@ -2,7 +2,7 @@
 //! name estimates for system-track voices. Applying an estimate is a separate opt-in policy;
 //! manual corrections and remembered identities always take precedence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,8 +62,13 @@ pub struct AppSpeakerEvidence {
     pub availability: AppEvidenceAvailability,
     #[serde(default)]
     pub unavailable_reason: Option<String>,
+    /// The app showed two people with the same display name. With `duplicate_display_names`
+    /// empty, the reader could not say which, so no name from this call is usable.
     #[serde(default)]
     pub duplicate_names: bool,
+    /// Display names the app showed for more than one person. Only these names are withheld.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_display_names: Vec<String>,
 }
 
 /// One sample of the meeting app's interface on the recording timeline.
@@ -164,7 +169,22 @@ impl Default for FusionPolicy {
 #[derive(Default)]
 struct Tally {
     speech_ms: u64,
-    by_name: HashMap<String, u64>,
+    /// Weighted milliseconds: a person highlighted together with one other counts half.
+    by_name: HashMap<String, f64>,
+}
+
+/// Part of the audio timeline where the app highlighted `name`, with that person's share of it.
+struct Highlight<'a> {
+    start: u64,
+    end: u64,
+    name: &'a str,
+    share: f64,
+}
+
+impl Highlight<'_> {
+    fn weighted_overlap(&self, start: u64, end: u64) -> f64 {
+        overlap_ms(start, end, self.start, self.end) as f64 * self.share
+    }
 }
 
 /// Keeps observation quarantine aligned with the name-fusion timeline.
@@ -173,13 +193,13 @@ pub fn app_speaker_highlight_latency_ms() -> u64 {
 }
 
 impl Tally {
-    fn evidence_ms(&self) -> u64 {
+    fn evidence_ms(&self) -> f64 {
         self.by_name.values().sum()
     }
 
-    fn leader(&self) -> Option<(&str, u64)> {
+    fn leader(&self) -> Option<(&str, f64)> {
         let mut entries: Vec<_> = self.by_name.iter().collect();
-        entries.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        entries.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| a.0.cmp(b.0)));
         entries.first().map(|(name, ms)| (name.as_str(), **ms))
     }
 }
@@ -197,10 +217,10 @@ pub fn suggest_names(
     for turn in turns.iter().filter(|turn| turn.end_ms > turn.start_ms) {
         let tally = tallies.entry(turn.voice).or_default();
         tally.speech_ms += turn.end_ms - turn.start_ms;
-        for (start, end, name) in &intervals {
-            let overlap = overlap_ms(turn.start_ms, turn.end_ms, *start, *end);
-            if overlap > 0 {
-                *tally.by_name.entry((*name).to_owned()).or_default() += overlap;
+        for highlight in &intervals {
+            let weighted = highlight.weighted_overlap(turn.start_ms, turn.end_ms);
+            if weighted > 0.0 {
+                *tally.by_name.entry(highlight.name.to_owned()).or_default() += weighted;
             }
         }
     }
@@ -210,9 +230,9 @@ pub fn suggest_names(
         .filter_map(|(voice, tally)| {
             let evidence = tally.evidence_ms();
             let (name, leader_ms) = tally.leader()?;
-            let agreement = leader_ms as f32 / evidence as f32;
-            let coverage = evidence as f32 / tally.speech_ms as f32;
-            (evidence >= policy.min_evidence_ms
+            let agreement = (leader_ms / evidence) as f32;
+            let coverage = (evidence / tally.speech_ms as f64) as f32;
+            (evidence >= policy.min_evidence_ms as f64
                 && coverage >= policy.min_coverage
                 && agreement >= policy.min_agreement)
                 .then(|| NameSuggestion {
@@ -229,31 +249,49 @@ pub fn suggest_names(
     suggestions
 }
 
-/// Intervals on the audio timeline where exactly one remote participant was highlighted.
-/// Several simultaneous highlights or none at all give no evidence.
+/// Most people a single sample may name. Two people talking over each other is common; with
+/// more highlights at once the outline no longer says much about any one voice.
+const MAX_SIMULTANEOUS_HIGHLIGHTS: usize = 2;
+
+/// Intervals on the audio timeline where one or two remote participants were highlighted. Each
+/// highlighted person gets an equal share of the interval. No highlight, more than two, or an
+/// unreadable label gives no evidence.
 fn attributable_intervals<'a>(
     samples: &[&'a SpeakingSample],
     policy: FusionPolicy,
-) -> Vec<(u64, u64, &'a str)> {
-    samples
-        .iter()
-        .enumerate()
-        .filter_map(|(index, sample)| {
-            let [name] = sample.speaking.as_slice() else {
-                return None;
-            };
-            if !sample.available || name.trim().is_empty() {
-                return None;
+) -> Vec<Highlight<'a>> {
+    let mut intervals = Vec::new();
+    for (index, sample) in samples.iter().enumerate() {
+        if !sample.available || sample.speaking.iter().any(|name| name.trim().is_empty()) {
+            continue;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for name in &sample.speaking {
+            if !names.iter().any(|seen| same_name(seen, name)) {
+                names.push(name);
             }
-            let observed_until = samples
-                .get(index + 1)
-                .map_or(u64::MAX, |next| next.at_ms)
-                .min(sample.at_ms.saturating_add(policy.sample_validity_ms));
-            let start = sample.at_ms.saturating_sub(policy.highlight_latency_ms);
-            let end = observed_until.saturating_sub(policy.highlight_latency_ms);
-            (end > start).then_some((start, end, name.as_str()))
-        })
-        .collect()
+        }
+        if names.is_empty() || names.len() > MAX_SIMULTANEOUS_HIGHLIGHTS {
+            continue;
+        }
+        let observed_until = samples
+            .get(index + 1)
+            .map_or(u64::MAX, |next| next.at_ms)
+            .min(sample.at_ms.saturating_add(policy.sample_validity_ms));
+        let start = sample.at_ms.saturating_sub(policy.highlight_latency_ms);
+        let end = observed_until.saturating_sub(policy.highlight_latency_ms);
+        if end <= start {
+            continue;
+        }
+        let share = 1.0 / names.len() as f64;
+        intervals.extend(names.into_iter().map(|name| Highlight {
+            start,
+            end,
+            name,
+            share,
+        }));
+    }
+    intervals
 }
 
 fn clear_system_voice(row: &MeetingUtterance) -> Option<u32> {
@@ -424,13 +462,13 @@ fn automatic_suggestions(turns: &[VoiceTurn], samples: &[SpeakingSample]) -> Vec
     suggest_names(&turns, samples, policy)
         .into_iter()
         .filter(|suggestion| {
-            let mut groups: Vec<(u64, u64)> = Vec::new();
+            let mut groups: Vec<(u64, f64)> = Vec::new();
             for turn in turns.iter().filter(|turn| turn.voice == suggestion.voice) {
                 let support = intervals
                     .iter()
-                    .filter(|(_, _, name)| same_name(name, &suggestion.name))
-                    .map(|(start, end, _)| overlap_ms(turn.start_ms, turn.end_ms, *start, *end))
-                    .sum::<u64>();
+                    .filter(|highlight| same_name(highlight.name, &suggestion.name))
+                    .map(|highlight| highlight.weighted_overlap(turn.start_ms, turn.end_ms))
+                    .sum::<f64>();
                 // Nearby acoustic fragments belong to one evidence turn. Grouping them does not
                 // add their intervening silence to agreement, coverage or supporting duration.
                 if let Some((end, supported_ms)) = groups.last_mut()
@@ -444,7 +482,7 @@ fn automatic_suggestions(turns: &[VoiceTurn], samples: &[SpeakingSample]) -> Vec
             }
             groups
                 .iter()
-                .filter(|(_, support)| *support >= 1_000)
+                .filter(|(_, support)| *support >= 1_000.0)
                 .count()
                 >= 3
         })
@@ -477,7 +515,7 @@ fn automatic_names_for_rows(
                         .filter(|turn| turn.voice == suggestion.voice)
                         .collect(),
                 );
-                let mut support = 0;
+                let mut support = 0.0;
                 for own in own {
                     for clean in turns.iter().filter(|turn| turn.voice == suggestion.voice) {
                         let start = own.start_ms.max(clean.start_ms);
@@ -487,14 +525,12 @@ fn automatic_names_for_rows(
                         }
                         support += intervals
                             .iter()
-                            .filter(|(_, _, name)| same_name(name, &suggestion.name))
-                            .map(|(observed_start, observed_end, _)| {
-                                overlap_ms(start, end, *observed_start, *observed_end)
-                            })
-                            .sum::<u64>();
+                            .filter(|highlight| same_name(highlight.name, &suggestion.name))
+                            .map(|highlight| highlight.weighted_overlap(start, end))
+                            .sum::<f64>();
                     }
                 }
-                if support < 1_000 {
+                if support < 1_000.0 {
                     continue;
                 }
                 let mut anchor: std::collections::BTreeSet<&str> = row
@@ -652,21 +688,37 @@ impl PennelEngine {
                     .any(|manual| manual.voice == Some(voice))
             })
         };
+        let duplicated = duplicated_display_names(&evidence);
+        let is_duplicated = |name: &str| {
+            duplicated
+                .as_ref()
+                .is_some_and(|names| names.contains(&display_name_key(name)))
+        };
+        let mut withheld_duplicate = false;
         result.suggestions = all_suggestions
             .iter()
             .filter(|suggestion| suggestion.app_id == evidence.app_id)
             .filter(|suggestion| !protected(suggestion.voice))
+            .filter(|suggestion| {
+                let duplicate = is_duplicated(&suggestion.name);
+                withheld_duplicate |= duplicate;
+                !duplicate
+            })
             .cloned()
             .collect();
-        result.status = if result.suggestions.is_empty() {
-            VoiceNamingStatus::InsufficientEvidence
+        (result.status, result.reason) = if !result.suggestions.is_empty() {
+            (VoiceNamingStatus::Suggested, None)
+        } else if withheld_duplicate {
+            (
+                VoiceNamingStatus::Conflict,
+                Some("duplicate_participant_names".into()),
+            )
         } else {
-            VoiceNamingStatus::Suggested
+            (
+                VoiceNamingStatus::InsufficientEvidence,
+                Some("insufficient_speaking_evidence".into()),
+            )
         };
-        result.reason = result
-            .suggestions
-            .is_empty()
-            .then(|| "insufficient_speaking_evidence".into());
 
         if !self.settings().meeting_app_speakers {
             result.status = VoiceNamingStatus::Disabled;
@@ -678,12 +730,7 @@ impl PennelEngine {
             result.reason = Some("unsupported_meeting_app".into());
             return result;
         }
-        let mut displayed_names = std::collections::HashSet::new();
-        let ambiguous_display_names = evidence.participants.iter().any(|name| {
-            let name = crate::voices::clean_name(name).to_lowercase();
-            !name.is_empty() && !displayed_names.insert(name)
-        });
-        if evidence.duplicate_names || ambiguous_display_names {
+        if duplicated.is_none() {
             result.status = VoiceNamingStatus::Conflict;
             result.reason = Some("duplicate_participant_names".into());
             return result;
@@ -739,6 +786,10 @@ impl PennelEngine {
             .into_iter()
             .map(decorate)
             .filter(|candidate| {
+                // Two people share this display name, so it cannot identify either voice.
+                if is_duplicated(&candidate.name) {
+                    return false;
+                }
                 if protected(candidate.voice) {
                     conflict |= authority_conflict(candidate.voice, &candidate.name);
                     return false;
@@ -986,6 +1037,32 @@ fn name_candidates(
     candidates
 }
 
+fn display_name_key(name: &str) -> String {
+    crate::voices::clean_name(name).to_lowercase()
+}
+
+/// Display names the app showed for more than one person, which therefore identify nobody.
+/// `None` when the app reported duplicates without saying which names, so every name is withheld.
+fn duplicated_display_names(evidence: &AppSpeakerEvidence) -> Option<HashSet<String>> {
+    let mut duplicated: HashSet<String> = evidence
+        .duplicate_display_names
+        .iter()
+        .map(|name| display_name_key(name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    if evidence.duplicate_names && duplicated.is_empty() {
+        return None;
+    }
+    let mut displayed = HashSet::new();
+    for name in &evidence.participants {
+        let name = display_name_key(name);
+        if !name.is_empty() && !displayed.insert(name.clone()) {
+            duplicated.insert(name);
+        }
+    }
+    Some(duplicated)
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
@@ -1054,10 +1131,49 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_highlights_give_no_evidence() {
+    fn continuous_overlap_splits_evidence_evenly_and_names_nobody() {
         let samples = sampled(0, 10_000, &["Ann", "Bert"]);
 
         assert!(suggest_names(&[turn(1, 0, 10_000)], &samples, policy()).is_empty());
+    }
+
+    #[test]
+    fn two_simultaneous_highlights_each_count_half() {
+        let mut samples = sampled(0, 8_000, &["Ann"]);
+        samples.extend(sampled(8_000, 10_000, &["Ann", "Bert"]));
+
+        let suggestions = suggest_names(&[turn(1, 0, 10_000)], &samples, policy());
+
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].name, "Ann");
+        // Ann: 8 s alone + 2 s at half weight; Bert: 2 s at half weight.
+        assert!((suggestions[0].agreement - 0.9).abs() < 0.001);
+        assert!((suggestions[0].coverage - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn three_simultaneous_highlights_stay_no_evidence() {
+        let mut samples = sampled(0, 8_000, &["Ann"]);
+        samples.extend(sampled(8_000, 10_000, &["Ann", "Bert", "Cas"]));
+
+        let suggestions = suggest_names(&[turn(1, 0, 10_000)], &samples, policy());
+
+        assert!((suggestions[0].agreement - 1.0).abs() < 0.001);
+        assert!((suggestions[0].coverage - 0.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn overlap_with_an_empty_or_repeated_label_is_not_split() {
+        let mut samples = sampled(0, 8_000, &["Ann"]);
+        samples.extend(sampled(8_000, 10_000, &["Ann", " "]));
+        let suggestions = suggest_names(&[turn(1, 0, 10_000)], &samples, policy());
+        assert!((suggestions[0].coverage - 0.8).abs() < 0.001);
+
+        let mut samples = sampled(0, 8_000, &["Ann"]);
+        samples.extend(sampled(8_000, 10_000, &["Ann", "ann"]));
+        let suggestions = suggest_names(&[turn(1, 0, 10_000)], &samples, policy());
+        assert!((suggestions[0].agreement - 1.0).abs() < 0.001);
+        assert!((suggestions[0].coverage - 1.0).abs() < 0.001);
     }
 
     #[test]
@@ -1610,6 +1726,100 @@ mod tests {
                 .iter()
                 .all(|row| row.metadata.automatic_name.is_none())
         );
+    }
+
+    fn with_duplicates(
+        engine: &PennelEngine,
+        id: &str,
+        participants: &[&str],
+        duplicate_names: bool,
+        duplicate_display_names: &[&str],
+    ) {
+        let key = engine.meeting_key(id);
+        let mut evidence = engine.voice_store().app_speaker_evidence(&key).unwrap();
+        evidence.participants = participants.iter().map(|name| (*name).into()).collect();
+        evidence.duplicate_names = duplicate_names;
+        evidence.duplicate_display_names = duplicate_display_names
+            .iter()
+            .map(|name| (*name).into())
+            .collect();
+        engine
+            .set_meeting_app_speaker_evidence(id, evidence)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_duplicated_display_name_blocks_only_that_name() {
+        let (_directory, engine, id) = automatic_fixture();
+        with_duplicates(&engine, &id, &["Ann", "Bert"], true, &["Bert"]);
+        let naming = engine.meeting_voice_naming(&id);
+        assert_eq!(naming.status, VoiceNamingStatus::AutomaticReady);
+        assert_eq!(naming.automatic_names[0].name, "Ann");
+        assert!(naming.suggestions.iter().any(|s| s.name == "Ann"));
+
+        // Display names that only differ in case or spacing are the same name to a reader.
+        with_duplicates(&engine, &id, &["Ann", "bert", " Bert"], false, &[]);
+        assert_eq!(
+            engine.meeting_voice_naming(&id).status,
+            VoiceNamingStatus::AutomaticReady
+        );
+
+        let applied = engine.apply_meeting_automatic_names(&id).unwrap();
+        assert_eq!(applied.automatic_names[0].name, "Ann");
+        assert_eq!(engine.meeting_store().speaker_names(&id)[0].name, "Ann");
+    }
+
+    #[test]
+    fn a_duplicated_name_cannot_be_suggested_or_applied() {
+        let (_directory, engine, id) = automatic_fixture();
+        with_duplicates(&engine, &id, &["Ann", "Bert"], true, &["ann"]);
+        let naming = engine.meeting_voice_naming(&id);
+        assert_eq!(naming.status, VoiceNamingStatus::Conflict);
+        assert_eq!(
+            naming.reason.as_deref(),
+            Some("duplicate_participant_names")
+        );
+        assert!(naming.suggestions.is_empty());
+        assert!(naming.automatic_names.is_empty());
+        assert!(
+            engine
+                .apply_meeting_automatic_names(&id)
+                .unwrap()
+                .automatic_names
+                .is_empty()
+        );
+        assert!(engine.meeting_store().speaker_names(&id).is_empty());
+        // A person can still be picked by hand, from the names the app showed.
+        assert!(naming.candidates.iter().any(|c| c.name == "Ann"));
+    }
+
+    #[test]
+    fn an_unattributed_duplicate_flag_still_blocks_every_name() {
+        let (_directory, engine, id) = automatic_fixture();
+        with_duplicates(&engine, &id, &["Ann", "Bert"], true, &[]);
+        let naming = engine.meeting_voice_naming(&id);
+        assert_eq!(naming.status, VoiceNamingStatus::Conflict);
+        assert!(naming.automatic_names.is_empty());
+        assert!(
+            engine
+                .apply_meeting_automatic_names(&id)
+                .unwrap()
+                .automatic_names
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn evidence_without_duplicates_keeps_its_serialized_form() {
+        let evidence = AppSpeakerEvidence::default();
+        let json = serde_json::to_value(&evidence).unwrap();
+        assert!(json.get("duplicate_display_names").is_none());
+        let old: AppSpeakerEvidence = serde_json::from_value(serde_json::json!({
+            "app_id": TEAMS, "samples": [], "duplicate_names": true
+        }))
+        .unwrap();
+        assert!(old.duplicate_names);
+        assert!(old.duplicate_display_names.is_empty());
     }
 
     #[test]
