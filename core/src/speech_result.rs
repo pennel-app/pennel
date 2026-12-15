@@ -114,6 +114,43 @@ impl SpeechTranscript {
         Self::validated(text, spans, self.timing_kind, u64::MAX).with_complete(self.complete)
     }
 
+    /// Removes sorted, non-overlapping byte ranges, keeping the timings of every retained span.
+    pub(crate) fn without_ranges(self, ranges: &[std::ops::Range<usize>]) -> Self {
+        if ranges.is_empty() {
+            return self;
+        }
+        let removed_before = |byte: usize| -> usize {
+            ranges
+                .iter()
+                .map(|range| byte.min(range.end).saturating_sub(range.start))
+                .sum()
+        };
+        let mut text = String::with_capacity(self.text.len());
+        let mut cursor = 0;
+        for range in ranges {
+            text.push_str(&self.text[cursor..range.start]);
+            cursor = range.end;
+        }
+        text.push_str(&self.text[cursor..]);
+        let spans = self
+            .spans
+            .into_iter()
+            .filter_map(|mut span| {
+                let start = span.start_byte as usize - removed_before(span.start_byte as usize);
+                let end = span.end_byte as usize - removed_before(span.end_byte as usize);
+                if start >= end {
+                    return None;
+                }
+                span.start_byte = u32::try_from(start).ok()?;
+                span.end_byte = u32::try_from(end).ok()?;
+                Some(span)
+            })
+            .collect();
+        Self::validated(text, spans, self.timing_kind, u64::MAX)
+            .with_complete(self.complete)
+            .trimmed()
+    }
+
     #[cfg(any(feature = "local-models", test))]
     pub(crate) fn from_parts(
         text: String,

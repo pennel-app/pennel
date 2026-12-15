@@ -1549,7 +1549,7 @@ impl PennelEngine {
                 continue;
             }
             let transcript = match self.stt_meeting(&settings, &wav, &keys) {
-                Ok(transcript) => transcript,
+                Ok(transcript) => crate::speech::clean_meeting_transcript(transcript),
                 Err(error) => {
                     // Stop service work and retain actionable provider/account guidance.
                     batch_error = Some(meeting_retry_error(error));
@@ -3535,18 +3535,92 @@ impl PennelEngine {
             .map(crate::SpeechTranscript::plain)
     }
 
-    pub(crate) fn transcribe_complete_local_timed(
+    /// Meeting recognition that carries context across chunks: local models get the previous
+    /// text of the same track, and a chunk detected in a language easily confused with the
+    /// meeting's established language is recognized again in that language.
+    pub(crate) fn stt_meeting_in(
+        &self,
+        settings: &Settings,
+        wav: &[u8],
+        keys: &ApiKeys,
+        speech: &mut crate::meeting_speech::MeetingSpeech,
+        track: &str,
+    ) -> Result<crate::SpeechTranscript, PennelError> {
+        let local = settings
+            .resolve(&settings.meeting_stt)
+            .filter(|(account, _)| account.kind == ProviderKind::Local)
+            .and_then(|(_, model)| self.models.path(&model));
+        let Some(path) = local else {
+            let transcript =
+                crate::speech::clean_meeting_transcript(self.stt_meeting(settings, wav, keys)?);
+            speech.observe(track, None, &transcript.text);
+            return Ok(transcript);
+        };
+        crate::local_engine::ensure_available()?;
+        let (samples, _) = decode_wav(wav).ok_or(PennelError::InvalidResponse {
+            message: "bad audio".into(),
+        })?;
+        let (transcript, detected) =
+            self.recognize_meeting_chunk(&path, &samples, settings, speech, track, false)?;
+        speech.observe(track, detected.as_deref(), &transcript.text);
+        Ok(transcript)
+    }
+
+    /// Complete local recognition of one saved-audio chunk within a whole-meeting rerun.
+    pub(crate) fn transcribe_meeting_local(
         &self,
         settings: &Settings,
         model_path: &Path,
         samples: &[f32],
+        speech: &mut crate::meeting_speech::MeetingSpeech,
+        track: &str,
     ) -> Result<crate::SpeechTranscript, PennelError> {
-        self.local.transcribe_complete_timed(
-            model_path,
+        let (transcript, detected) =
+            self.recognize_meeting_chunk(model_path, samples, settings, speech, track, true)?;
+        speech.observe(track, detected.as_deref(), &transcript.text);
+        Ok(transcript)
+    }
+
+    fn recognize_meeting_chunk(
+        &self,
+        path: &Path,
+        samples: &[f32],
+        settings: &Settings,
+        speech: &crate::meeting_speech::MeetingSpeech,
+        track: &str,
+        require_complete: bool,
+    ) -> Result<(crate::SpeechTranscript, Option<String>), PennelError> {
+        let terms = capped_terms(&settings.dictionary, MAX_PROMPT_CHARS);
+        let context = speech.context(track);
+        let (transcript, detected) = self.local.transcribe_meeting(
+            path,
             samples,
             settings.language.as_deref(),
-            &capped_terms(&settings.dictionary, MAX_PROMPT_CHARS),
-        )
+            &terms,
+            context.as_deref(),
+            require_complete,
+        )?;
+        let first = (
+            crate::speech::clean_meeting_transcript(transcript),
+            detected,
+        );
+        let Some(language) = speech.correction_for(first.1.as_deref()) else {
+            return Ok(first);
+        };
+        match self.local.transcribe_meeting(
+            path,
+            samples,
+            Some(&language),
+            &terms,
+            context.as_deref(),
+            require_complete,
+        ) {
+            Ok((retry, _)) if retry.complete || !first.0.complete => Ok((
+                crate::speech::clean_meeting_transcript(retry),
+                Some(language),
+            )),
+            _ => Ok(first),
+        }
     }
 
     pub(crate) fn preview_local(

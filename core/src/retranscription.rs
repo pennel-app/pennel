@@ -401,15 +401,19 @@ impl PennelEngine {
         };
         self.publish_retranscription(id, &status, &mut notify);
         let mut result = (|| {
-            let mut utterances = stage_audio_timed(
+            let mut speech =
+                crate::meeting_speech::MeetingSpeech::new(frozen.settings.language.as_deref());
+            let mut utterances = stage_audio_tracked(
                 &tracks,
                 &exclusions,
                 &mut decode,
-                |samples| {
-                    self.transcribe_complete_local_timed(
+                |samples, source| {
+                    self.transcribe_meeting_local(
                         &frozen.settings,
                         &frozen.model_path,
                         samples,
+                        &mut speech,
+                        source,
                     )
                 },
                 |progress| {
@@ -417,6 +421,7 @@ impl PennelEngine {
                     self.publish_retranscription(id, &status, &mut notify);
                 },
             )?;
+            drop_echo_rows(&mut utterances);
             if utterances.is_empty() {
                 return Err(PennelError::NoSpeech);
             }
@@ -656,6 +661,14 @@ pub(crate) fn saved_tracks(
     Ok(tracks)
 }
 
+/// A rerun recognizes the whole microphone track again, including call audio it picked up;
+/// rows that only repeat the others are dropped as during the live meeting.
+fn drop_echo_rows(utterances: &mut Vec<crate::meeting_utterances::MeetingUtterance>) {
+    let segments: Vec<Segment> = utterances.iter().map(|row| row.segment.clone()).collect();
+    let mut removed = crate::transcript_filter::removed(&segments, &[]).into_iter();
+    utterances.retain(|_| !removed.next().unwrap_or(false));
+}
+
 #[cfg(test)]
 pub(crate) fn stage_audio(
     tracks: &[(Speaker, PathBuf)],
@@ -674,15 +687,40 @@ pub(crate) fn stage_audio(
     .map(|rows| rows.into_iter().map(|row| row.segment).collect())
 }
 
+#[cfg(test)]
 pub(crate) fn stage_audio_timed(
     tracks: &[(Speaker, PathBuf)],
     exclusions: &[(u64, u64)],
-    mut decode: impl FnMut(&Path) -> Result<Vec<f32>, PennelError>,
+    decode: impl FnMut(&Path) -> Result<Vec<f32>, PennelError>,
     mut transcribe: impl FnMut(&[f32]) -> Result<crate::SpeechTranscript, PennelError>,
+    progress: impl FnMut(RetranscriptionProgress),
+) -> Result<Vec<crate::meeting_utterances::MeetingUtterance>, PennelError> {
+    stage_audio_tracked(
+        tracks,
+        exclusions,
+        decode,
+        |samples, _| transcribe(samples),
+        progress,
+    )
+}
+
+/// Recognizes each track in order; `transcribe` also receives the recording source of the chunk.
+pub(crate) fn stage_audio_tracked(
+    tracks: &[(Speaker, PathBuf)],
+    exclusions: &[(u64, u64)],
+    mut decode: impl FnMut(&Path) -> Result<Vec<f32>, PennelError>,
+    mut transcribe: impl FnMut(&[f32], &str) -> Result<crate::SpeechTranscript, PennelError>,
     mut progress: impl FnMut(RetranscriptionProgress),
 ) -> Result<Vec<crate::meeting_utterances::MeetingUtterance>, PennelError> {
     let mut segments = Vec::new();
     for (speaker, path) in tracks {
+        let source = if path.file_name().is_some_and(|name| name == "room.m4a") {
+            "room_microphone"
+        } else if *speaker == Speaker::Me {
+            "microphone"
+        } else {
+            "system_audio"
+        };
         progress(RetranscriptionProgress {
             phase: RetranscriptionPhase::Decoding,
             speaker: Some(*speaker),
@@ -718,27 +756,22 @@ pub(crate) fn stage_audio_timed(
                     chunk.samples.len() as u64,
                     16_000,
                 ));
-            let transcript = transcribe(&chunk.samples)?;
+            let transcript = transcribe(&chunk.samples, source)?;
             if !transcript.complete {
                 return Err(PennelError::InvalidResponse {
                     message: "Recognition stopped before the saved audio ended. The previous transcript has not been changed.".into(),
                 });
             }
-            let transcript = crate::SpeechTranscript::validated(
-                transcript.text,
-                transcript.spans,
-                transcript.timing_kind,
-                end_ms - chunk.start_ms,
-            )
-            .trimmed();
+            let transcript = crate::speech::clean_meeting_transcript(
+                crate::SpeechTranscript::validated(
+                    transcript.text,
+                    transcript.spans,
+                    transcript.timing_kind,
+                    end_ms - chunk.start_ms,
+                )
+                .trimmed(),
+            );
             if !is_hallucination(&transcript.text) {
-                let source = if path.file_name().is_some_and(|name| name == "room.m4a") {
-                    "room_microphone"
-                } else if *speaker == Speaker::Me {
-                    "microphone"
-                } else {
-                    "system_audio"
-                };
                 let mut row = crate::meeting_utterances::MeetingUtterance::new(
                     Segment {
                         start_ms: chunk.start_ms,
@@ -796,6 +829,40 @@ pub(crate) fn stage_audio_timed(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rerun_drops_microphone_rows_that_repeat_the_others() {
+        let row = |speaker, start_ms, end_ms, text: &str| {
+            crate::meeting_utterances::MeetingUtterance::new(
+                Segment {
+                    start_ms,
+                    end_ms,
+                    speaker,
+                    text: text.into(),
+                    failed: false,
+                    voice: None,
+                },
+                None,
+            )
+        };
+        let call = "we moeten de klant nog laten weten dat de levering een week later komt";
+        let mut rows = vec![
+            row(Speaker::Others, 0, 20_000, call),
+            row(Speaker::Me, 1_000, 21_000, call),
+            row(
+                Speaker::Me,
+                25_000,
+                30_000,
+                "prima dan bel ik ze morgen zelf even op",
+            ),
+        ];
+        super::drop_echo_rows(&mut rows);
+        let kept: Vec<_> = rows
+            .iter()
+            .map(|r| (r.segment.speaker, r.segment.start_ms))
+            .collect();
+        assert_eq!(kept, [(Speaker::Others, 0), (Speaker::Me, 25_000)]);
+    }
+
     use super::*;
     use crate::meetings::{MeetingStore, Segment, Speaker, SpeakerName};
     use std::cell::RefCell;
