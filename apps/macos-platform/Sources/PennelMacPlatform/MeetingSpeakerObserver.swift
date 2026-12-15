@@ -72,6 +72,16 @@ struct TeamsEndTransitionBudget {
 
 enum TeamsEndTransitionDecision: Equatable { case wait, cleanEnd, invalidate }
 
+/// What a readable window means for a binding kept through a pause.
+enum TeamsBindingResume: Equatable {
+    /// The same process and window: continue the call under its existing identity.
+    case resume
+    /// The same window without call controls yet: stay paused.
+    case wait
+    /// Anything else gets a new identity, which ends the recording's evidence as a changed call.
+    case replace
+}
+
 struct MeetingSpeakerSnapshot: Equatable {
     /// False when no participant tile was readable, e.g. the window is minimized or not a meeting.
     var available: Bool
@@ -454,9 +464,11 @@ enum MeetingSpeakerObserver {
         let windowNumber: UInt32
         let windowId: String
         var containers: [AXUIElement]
-        let refreshAfter: Date
+        var refreshAfter: Date
         let trustedLifecycle: Bool
         var ended = false
+        /// Kept through an unreadable interval without its tiles; see `resumeDecision`.
+        var paused = false
     }
     private struct EndTransition {
         let budget: TeamsEndTransitionBudget
@@ -467,10 +479,38 @@ enum MeetingSpeakerObserver {
     }
     nonisolated(unsafe) private static var containerCache: ContainerCache?
 
-    private static func unavailable(_ reason: String) -> MeetingSpeakerSnapshot {
-        // A later readable window must establish a fresh association rather than reuse stale tiles.
-        lock.withLock { containerCache = nil }
+    /// `boundWindowPresent` is nil when the read stopped before the windows could be enumerated.
+    private static func unavailable(_ reason: String, boundWindowPresent: Bool? = false) -> MeetingSpeakerSnapshot {
+        lock.withLock {
+            if pauseKeepsBinding(reason, boundWindowPresent: boundWindowPresent), var paused = containerCache, !paused.ended {
+                // Only the call identity survives the pause. Tiles read before it are never reused.
+                paused.containers = []
+                paused.refreshAfter = .distantPast
+                paused.paused = true
+                containerCache = paused
+            } else {
+                // A later readable window must establish a fresh association rather than reuse stale tiles.
+                containerCache = nil
+            }
+        }
         return MeetingSpeakerSnapshot(available: false, participants: [], speaking: [], unavailableReason: reason)
+    }
+
+    /// Reads that say nothing about the bound call itself keep its identity, so the same window can
+    /// resume it. Permission, process and call changes, and a bound window that is gone, never do.
+    static func pauseKeepsBinding(_ reason: String, boundWindowPresent: Bool?) -> Bool {
+        switch reason {
+        case "window_hidden", "window_unavailable", "window_not_visible": return boundWindowPresent != false
+        case "ambiguous_call", "layout_unavailable": return boundWindowPresent == true
+        default: return false
+        }
+    }
+
+    /// `sameProcess` covers the pid, process start time and kernel identity of the bound call.
+    static func resumeDecision(paused: Bool, sameProcess: Bool, sameWindow: Bool, sameWindowNumber: Bool,
+                               callControls: Bool) -> TeamsBindingResume {
+        guard sameProcess, sameWindow, sameWindowNumber else { return .replace }
+        return !paused || callControls ? .resume : .wait
     }
 
     static func snapshot(appId: String) -> MeetingSpeakerSnapshot {
@@ -508,7 +548,7 @@ enum MeetingSpeakerObserver {
             return unavailable(apps.count > 1 ? "ambiguous_process" : "app_unavailable")
         }
         guard !app.isTerminated else { return unavailable("app_unavailable") }
-        guard !app.isHidden else { return unavailable("window_hidden") }
+        guard !app.isHidden else { return unavailable("window_hidden", boundWindowPresent: nil) }
         let bound = cached.flatMap { cache -> ContainerCache? in
             guard cache.pid == pid, cache.processStartedAtMs == processStartedAtMs,
                   cache.processIdentity == nil || currentIdentity == nil || cache.processIdentity == currentIdentity else { return nil }
@@ -528,16 +568,16 @@ enum MeetingSpeakerObserver {
         var focusedValue: AnyObject?
         guard AXUIElementCopyAttributeValue(root, kAXFocusedWindowAttribute as CFString, &focusedValue) == .success,
               let focusedValue, CFGetTypeID(focusedValue) == AXUIElementGetTypeID()
-        else { return unavailable("window_unavailable") }
+        else { return unavailable("window_unavailable", boundWindowPresent: transition == nil ? nil : false) }
         let window = unsafeBitCast(focusedValue, to: AXUIElement.self)
         var minimizedValue: AnyObject?
         guard AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimizedValue) == .success,
               let minimized = minimizedValue as? Bool, !minimized
-        else { return unavailable("window_hidden") }
+        else { return unavailable("window_hidden", boundWindowPresent: transition == nil ? nil : false) }
         guard let bounds = windowBounds(window),
               let descriptions = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
               let windowNumber = visibleWindowNumber(pid: pid, bounds: bounds, windows: descriptions)
-        else { return unavailable("window_not_visible") }
+        else { return unavailable("window_not_visible", boundWindowPresent: transition == nil ? nil : false) }
 
         // Global system audio can contain a second call in this same process. Enumerate every
         // top-level window, including covered/minimized ones, before accepting the focused call.
@@ -615,15 +655,22 @@ enum MeetingSpeakerObserver {
                 return autoreleasepool { snapshotInsidePool(appId: appId, transition: reconciliation) }
             }
             log.notice("call association unavailable: trusted=\(bound?.trustedLifecycle == true), bound_window=\(states.contains(where: \.bound)), same_window=\(sameWindow), kernel_matches=\(kernelMatches), call_count=\(states.filter { $0.kind == .call }.count), unknown_count=\(states.filter { $0.kind == .unreadable }.count), transition=\(transition != nil)")
-            return unavailable(reason)
+            // The main window or a side window in front of the still-open bound call pauses it.
+            return unavailable(reason, boundWindowPresent: transition == nil && states.contains(where: \.bound))
         }
 
-        let previous = bound.flatMap { !$0.ended && $0.windowNumber == windowNumber && CFEqual($0.window, window) ? $0 : nil }
-        let windowId = previous?.windowId ?? UUID().uuidString
         guard let focusedIndex = states.firstIndex(where: \.focused) else { return unavailable("window_unavailable") }
         let focusedNode = nodes[focusedIndex]
         var scan: (snapshot: MeetingSpeakerSnapshot, containers: [AccessibilityParticipantNode])
         let active = TeamsParticipantParser.hasNativeCallControls(focusedNode)
+        // `bound` already matched the pid, process start time and kernel identity.
+        let resume = bound.map {
+            resumeDecision(paused: $0.paused, sameProcess: !$0.ended, sameWindow: CFEqual($0.window, window),
+                           sameWindowNumber: $0.windowNumber == windowNumber, callControls: active)
+        } ?? .replace
+        if resume == .wait { return unavailable("layout_unavailable", boundWindowPresent: true) }
+        let previous = resume == .resume ? bound : nil
+        let windowId = previous?.windowId ?? UUID().uuidString
         if lookupTransient {
             // The cached kernel birth/executable and actual AX/CG window must all match. Do not
             // collect names while app-registration metadata is unavailable, even from readable tiles.
@@ -635,7 +682,9 @@ enum MeetingSpeakerObserver {
         } else {
             scan = TeamsParticipantParser.scan([focusedNode])
         }
-        guard scan.snapshot.available || active else { return unavailable("layout_unavailable") }
+        guard scan.snapshot.available || active else {
+            return unavailable("layout_unavailable", boundWindowPresent: previous != nil && transition == nil)
+        }
         lock.withLock {
             containerCache = ContainerCache(
                 pid: pid, application: app, processIdentity: currentIdentity ?? previous?.processIdentity, processStartedAtMs: processStartedAtMs, window: window,
