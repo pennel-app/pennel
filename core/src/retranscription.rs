@@ -421,6 +421,7 @@ impl PennelEngine {
                     self.publish_retranscription(id, &status, &mut notify);
                 },
             )?;
+            drop_echo_rows(&mut utterances);
             if utterances.is_empty() {
                 return Err(PennelError::NoSpeech);
             }
@@ -660,6 +661,14 @@ pub(crate) fn saved_tracks(
     Ok(tracks)
 }
 
+/// A rerun recognizes the whole microphone track again, including call audio it picked up;
+/// rows that only repeat the others are dropped as during the live meeting.
+fn drop_echo_rows(utterances: &mut Vec<crate::meeting_utterances::MeetingUtterance>) {
+    let segments: Vec<Segment> = utterances.iter().map(|row| row.segment.clone()).collect();
+    let mut removed = crate::transcript_filter::removed(&segments, &[]).into_iter();
+    utterances.retain(|_| !removed.next().unwrap_or(false));
+}
+
 #[cfg(test)]
 pub(crate) fn stage_audio(
     tracks: &[(Speaker, PathBuf)],
@@ -820,6 +829,40 @@ pub(crate) fn stage_audio_tracked(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rerun_drops_microphone_rows_that_repeat_the_others() {
+        let row = |speaker, start_ms, end_ms, text: &str| {
+            crate::meeting_utterances::MeetingUtterance::new(
+                Segment {
+                    start_ms,
+                    end_ms,
+                    speaker,
+                    text: text.into(),
+                    failed: false,
+                    voice: None,
+                },
+                None,
+            )
+        };
+        let call = "we moeten de klant nog laten weten dat de levering een week later komt";
+        let mut rows = vec![
+            row(Speaker::Others, 0, 20_000, call),
+            row(Speaker::Me, 1_000, 21_000, call),
+            row(
+                Speaker::Me,
+                25_000,
+                30_000,
+                "prima dan bel ik ze morgen zelf even op",
+            ),
+        ];
+        super::drop_echo_rows(&mut rows);
+        let kept: Vec<_> = rows
+            .iter()
+            .map(|r| (r.segment.speaker, r.segment.start_ms))
+            .collect();
+        assert_eq!(kept, [(Speaker::Others, 0), (Speaker::Me, 25_000)]);
+    }
+
     use super::*;
     use crate::meetings::{MeetingStore, Segment, Speaker, SpeakerName};
     use std::cell::RefCell;
