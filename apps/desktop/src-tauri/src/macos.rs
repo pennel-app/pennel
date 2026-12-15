@@ -583,6 +583,9 @@ pub struct MeetingSpeakers {
     pub unavailable_reason: Option<String>,
     #[serde(default)]
     pub duplicate_names: bool,
+    /// Which display names were shared. Older native builds report only the flag.
+    #[serde(default)]
+    pub duplicate_display_names: Vec<String>,
 }
 
 /// Blocks for tens of milliseconds while the meeting app's interface is read; call it off the main thread.
