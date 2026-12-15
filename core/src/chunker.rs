@@ -5,6 +5,10 @@ const MAX_SECONDS: u32 = 30;
 const FRAME_MS: u32 = 100;
 const SILENCE_FRAMES: usize = 6;
 const SILENCE_RMS: f32 = 0.01;
+/// Without a real pause before the maximum, look this far back for the gap between two words.
+const FALLBACK_SEARCH_SECONDS: u32 = 5;
+/// The fallback gap must be clearly quieter than the speech around it to be worth cutting in.
+const FALLBACK_QUIET_RATIO: f32 = 0.5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
@@ -18,6 +22,7 @@ pub struct Chunker {
     buffer: Vec<f32>,
     buffer_start: u64,
     quiet: Vec<bool>,
+    rms: Vec<f32>,
 }
 
 impl Chunker {
@@ -27,6 +32,7 @@ impl Chunker {
             buffer: Vec::new(),
             buffer_start: 0,
             quiet: Vec::new(),
+            rms: Vec::new(),
         }
     }
 
@@ -78,6 +84,7 @@ impl Chunker {
             let window = &self.buffer[start..start + frame];
             let rms = (window.iter().map(|s| s * s).sum::<f32>() / frame as f32).sqrt();
             self.quiet.push(rms < SILENCE_RMS);
+            self.rms.push(rms);
         }
     }
 
@@ -96,7 +103,33 @@ impl Chunker {
                 return Some(end);
             }
         }
-        (self.buffer.len() >= max).then_some(max)
+        (self.buffer.len() >= max).then(|| self.quietest_cut(max))
+    }
+
+    /// Cuts in the middle of the quietest frame shortly before `max`, so continuous speech is
+    /// split between words rather than mid-word; uniform audio still cuts exactly at `max`.
+    fn quietest_cut(&self, max: usize) -> usize {
+        let frame = self.frame_len();
+        let last = max / frame;
+        let first = last.saturating_sub((FALLBACK_SEARCH_SECONDS * 1000 / FRAME_MS) as usize);
+        let window = &self.rms[first..last.min(self.rms.len())];
+        if window.is_empty() {
+            return max;
+        }
+        let mut sorted = window.to_vec();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        let (offset, quietest) =
+            window
+                .iter()
+                .enumerate()
+                .fold((0, f32::INFINITY), |best, (i, &rms)| {
+                    if rms <= best.1 { (i, rms) } else { best }
+                });
+        if quietest >= median * FALLBACK_QUIET_RATIO {
+            return max;
+        }
+        (first + offset) * frame + frame / 2
     }
 
     fn take(&mut self, len: usize) -> Option<Chunk> {
@@ -104,6 +137,7 @@ impl Chunker {
         let start_ms = self.buffer_start * 1000 / u64::from(self.sample_rate);
         self.buffer_start += len as u64;
         self.quiet.clear();
+        self.rms.clear();
         self.update_quiet();
         has_speech(&samples, self.sample_rate).then_some(Chunk { start_ms, samples })
     }
@@ -148,6 +182,40 @@ mod tests {
         let chunks = chunker.push(&tone(40.0));
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].samples.len(), 30 * SR);
+    }
+
+    #[test]
+    fn long_speech_without_a_pause_is_cut_in_its_quietest_gap() {
+        let mut chunker = Chunker::new(SR as u32);
+        // A 200 ms gap is shorter than the 600 ms pause rule but still between two words.
+        let audio = [tone(27.0), silence(0.2), tone(10.0)].concat();
+        let chunks = chunker.push(&audio);
+        assert_eq!(chunks.len(), 1);
+        assert!(
+            (27.0..=27.2).contains(&secs(&chunks[0])),
+            "{}",
+            secs(&chunks[0])
+        );
+    }
+
+    #[test]
+    fn quietest_gap_cut_does_not_depend_on_push_sizes() {
+        let audio = [tone(27.0), silence(0.2), tone(10.0)].concat();
+        let mut big = Chunker::new(SR as u32);
+        let mut expected = big.push(&audio);
+        expected.extend(big.flush());
+        let mut small = Chunker::new(SR as u32);
+        let mut actual: Vec<Chunk> = audio.chunks(1234).flat_map(|b| small.push(b)).collect();
+        actual.extend(small.flush());
+        let shape = |chunks: &[Chunk]| -> Vec<(u64, usize)> {
+            chunks
+                .iter()
+                .map(|c| (c.start_ms, c.samples.len()))
+                .collect()
+        };
+        assert_eq!(shape(&actual), shape(&expected));
+        let total: usize = actual.iter().map(|c| c.samples.len()).sum();
+        assert_eq!(total, audio.len());
     }
 
     #[test]
