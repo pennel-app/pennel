@@ -655,3 +655,29 @@ final class MeetingSpeakerBindingPauseTests: XCTestCase {
     }
 }
 
+final class MeetingSpeakerDuplicateNameTests: XCTestCase {
+    private let idleRing = ["fui-Primitive", "___dv8x4j0", "f1429bq1"]
+    private let speakingRing = ["fui-Primitive", "___1vvhwjq", "vdi-frame-occlusion"]
+
+    func testReportsWhichDisplayNamesWereShared() {
+        let snapshot = TeamsParticipantParser.snapshot(windows: [window(
+            tile("Ann, video is on", shown: "Ann", ring: speakingRing),
+            tile("ann, video is off", shown: "ann", ring: idleRing),
+            tile("Bert, video is off", shown: "Bert", ring: idleRing),
+            tile("ANN, video is off", shown: "ANN", ring: idleRing)
+        )])
+        XCTAssertTrue(snapshot.duplicateNames)
+        XCTAssertEqual(snapshot.duplicateDisplayNames, ["Ann"])
+        XCTAssertEqual(snapshot.participants, ["Ann", "Bert"])
+    }
+
+    func testMergingKeepsSharedNamesFromEitherWindow() {
+        let a = MeetingSpeakerSnapshot(available: true, participants: ["Ann"], speaking: [], duplicateNames: true,
+                                       duplicateDisplayNames: ["Ann"])
+        let b = MeetingSpeakerSnapshot(available: true, participants: ["Bert"], speaking: [], duplicateNames: true,
+                                       duplicateDisplayNames: ["Bert", "Ann"])
+        let merged = MeetingSpeakerObserver.merge(a, b)
+        XCTAssertTrue(merged.duplicateNames)
+        XCTAssertEqual(merged.duplicateDisplayNames, ["Ann", "Bert"])
+    }
+}

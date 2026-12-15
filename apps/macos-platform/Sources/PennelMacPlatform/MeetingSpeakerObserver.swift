@@ -93,6 +93,8 @@ struct MeetingSpeakerSnapshot: Equatable {
     var windowId: String? = nil
     var unavailableReason: String? = nil
     var duplicateNames = false
+    /// Display names shown for more than one person, in first-seen form.
+    var duplicateDisplayNames: [String] = []
     var callEnded = false
     var callActive = false
 }
@@ -336,7 +338,8 @@ enum TeamsParticipantParser {
             if !result.add(tile(root)) { collect(root, depth: 0, into: &result) }
         }
         let available = !result.participants.isEmpty || roots.contains(where: knownSoloCall)
-        let snapshot = MeetingSpeakerSnapshot(available: available, participants: result.participants, speaking: result.speaking, duplicateNames: result.duplicateNames)
+        let snapshot = MeetingSpeakerSnapshot(available: available, participants: result.participants, speaking: result.speaking,
+                                              duplicateNames: result.duplicateNames, duplicateDisplayNames: result.duplicateDisplayNames)
         return (snapshot, result.containers)
     }
 
@@ -345,10 +348,16 @@ enum TeamsParticipantParser {
         var speaking: [String] = []
         var containers: [Node] = []
         var duplicateNames = false
+        var duplicateDisplayNames: [String] = []
 
         mutating func add(_ tile: (name: String, speaking: Bool)?) -> Bool {
             guard let tile else { return false }
-            if participants.contains(where: { $0.caseInsensitiveCompare(tile.name) == .orderedSame }) { duplicateNames = true } else { participants.append(tile.name) }
+            if let shown = participants.first(where: { $0.caseInsensitiveCompare(tile.name) == .orderedSame }) {
+                duplicateNames = true
+                if !duplicateDisplayNames.contains(shown) { duplicateDisplayNames.append(shown) }
+            } else {
+                participants.append(tile.name)
+            }
             if tile.speaking, !speaking.contains(tile.name) { speaking.append(tile.name) }
             return true
         }
@@ -816,7 +825,8 @@ enum MeetingSpeakerObserver {
             available: a.available || b.available,
             participants: union(a.participants, b.participants),
             speaking: union(a.speaking, b.speaking),
-            duplicateNames: a.duplicateNames || b.duplicateNames
+            duplicateNames: a.duplicateNames || b.duplicateNames,
+            duplicateDisplayNames: union(a.duplicateDisplayNames, b.duplicateDisplayNames)
         )
     }
 
